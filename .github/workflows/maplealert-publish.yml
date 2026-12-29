@@ -19,7 +19,7 @@ on:
 # tagged maplealert-stage-popN. Publication triggers automatic promotion. For a retry,
 # dispatch maplealert-ready with client_payload.pop = N or commit {"pop":N} to
 # maplealert/request.json on main. Never put source or a private key here.
-# Set the Actions variable MAPLEALERT_PUBLIC_KEY to the existing Ed25519 public key (hex).
+# Client-pinned update verification key. No private material is needed.
 permissions: {}
 concurrency:
   group: maplealert-channel-v1
@@ -40,7 +40,7 @@ jobs:
       - name: Validate channel and promote only a signed next version
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLIC_KEY: ${{ vars.MAPLEALERT_PUBLIC_KEY }}
+          PUBLIC_KEY: '5c7a325f62dea3373c92f14e34e4d83d5b944fb13a62f9d7e7c1dbe510c6f8d2'
           REQUEST: ${{ inputs.pop || github.event.client_payload.pop || '' }}
         shell: python
         run: |
@@ -91,17 +91,12 @@ jobs:
               check(isinstance(d['slots'], dict) and d['slots'] and all(
                   re.fullmatch('[0-9a-f]{64}', k) and re.fullmatch('[0-9a-f]{96}', v)
                   for k,v in d['slots'].items()), 'Invalid recipients')
-              if not public:
-                  # Bootstrap a read-only integrity check of the known, previously verified release.
-                  check(digest(raw) == '2e0b17eb89c30dea4823098d808dbddb866a17e1c94f5d37151a85668c39c3c0',
-                        'Set MAPLEALERT_PUBLIC_KEY to verify other manifests')
-              else:
-                  check(re.fullmatch('[a-fA-F0-9]{64}', public), 'Invalid public key')
-                  Path('key.der').write_bytes(bytes.fromhex('302a300506032b6570032100' + public))
-                  Path('sig').write_bytes(bytes.fromhex(env['signature']))
-                  Path('payload').write_bytes(domain + json.dumps(d,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii'))
-                  subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey','key.der','-keyform','DER',
-                                  '-rawin','-in','payload','-sigfile','sig'],check=True)
+              check(re.fullmatch('[a-fA-F0-9]{64}', public), 'Invalid public key')
+              Path('key.der').write_bytes(bytes.fromhex('302a300506032b6570032100' + public))
+              Path('sig').write_bytes(bytes.fromhex(env['signature']))
+              Path('payload').write_bytes(domain + json.dumps(d,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii'))
+              subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey','key.der','-keyform','DER',
+                              '-rawin','-in','payload','-sigfile','sig'],check=True)
               return d
 
           def package(r, d):
@@ -128,8 +123,6 @@ jobs:
                   if any(f['filename']=='maplealert/request.json' and f['status'] in ('added','modified') for f in change['files']):
                       wanted = str(json.loads(gh('api', f"repos/{repo}/contents/maplealert/request.json?ref={os.environ['GITHUB_SHA']}",
                                                 '-H','Accept: application/vnd.github.raw+json'))['pop'])
-              if wanted and not public:
-                  raise RuntimeError('Set MAPLEALERT_PUBLIC_KEY before publishing. The live channel was not modified.')
               live = release(tag)
               check(live['id'] == 502518988, 'Unexpected destination')
               old = asset(live,index)
