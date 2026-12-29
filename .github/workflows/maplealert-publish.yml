@@ -1,0 +1,162 @@
+name: MapleAlert channel
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/maplealert-publish.yml', 'maplealert/request.json']
+  repository_dispatch:
+    types: [maplealert-ready]
+  workflow_dispatch:
+    inputs:
+      pop:
+        description: 'Signed staging version number (leave blank to verify only)'
+        required: false
+        type: string
+
+# No checkout, build secrets, customer database or signing key on this public runner.
+# A trusted builder stages MapleAlert.json and its encrypted .maple in a prerelease
+# tagged maplealert-stage-popN. Send maplealert-ready with client_payload.pop = N,
+# or commit {"pop":N} to maplealert/request.json on main to promote the signed pair.
+# Set the Actions variable MAPLEALERT_PUBLIC_KEY to the existing Ed25519 public key (hex).
+permissions: {}
+concurrency:
+  group: maplealert-channel-v1
+  cancel-in-progress: false
+
+jobs:
+  channel:
+    if: github.ref == 'refs/heads/main' && github.repository == 'junpyo32-crypto/MapleRemake-Update'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - name: Validate channel and promote only a signed next version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_KEY: ${{ vars.MAPLEALERT_PUBLIC_KEY }}
+          REQUEST: ${{ inputs.pop || github.event.client_payload.pop || '' }}
+        shell: python
+        run: |
+          import hashlib, json, os, re, subprocess, tempfile
+          from pathlib import Path
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = 'maplealert-channel-v1'
+          index = 'MapleAlert.json'
+          public = os.environ['PUBLIC_KEY'].strip()
+          api = f'repos/{repo}/releases'
+          domain = b'MapleAlert/update/v1\0'
+          def check(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], timeout=150)
+
+          def request(path, *args):
+              return json.loads(gh('api', path, *args))
+
+          def release(name):
+              r = request(f'{api}/tags/{name}')
+              check(r['tag_name'] == name and r['prerelease'] and not r['draft'], 'Expected a published prerelease')
+              return r
+
+          def asset(r, name):
+              matches = [a for a in r['assets'] if a['name'] == name and a['state'] == 'uploaded']
+              check(len(matches) == 1, 'Missing or ambiguous release asset')
+              return matches[0]
+
+          def download(a, limit):
+              check(0 < a['size'] <= limit, 'Unexpected asset size')
+              raw = gh('api', f"{api}/assets/{a['id']}", '-H', 'Accept: application/octet-stream')
+              check(len(raw) == a['size'], 'Incomplete download')
+              return raw
+
+          def digest(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def verify(raw):
+              env = json.loads(raw)
+              d = env['doc']
+              check(d['product'] == tag and type(d['pop']) is int and 3 <= d['pop'] <= 999999, 'Wrong channel or version')
+              check(type(d['size']) is int and 0 < d['size'] <= 200*1024*1024, 'Invalid size')
+              check(all(re.fullmatch('[0-9a-f]{64}', d[x]) for x in ('blob','salt','sha')), 'Invalid hash')
+              check(isinstance(d['slots'], dict) and d['slots'] and all(
+                  re.fullmatch('[0-9a-f]{64}', k) and re.fullmatch('[0-9a-f]{96}', v)
+                  for k,v in d['slots'].items()), 'Invalid recipients')
+              if not public:
+                  # Bootstrap a read-only integrity check of the known, previously verified release.
+                  check(digest(raw) == '2e0b17eb89c30dea4823098d808dbddb866a17e1c94f5d37151a85668c39c3c0',
+                        'Set MAPLEALERT_PUBLIC_KEY to verify other manifests')
+              else:
+                  check(re.fullmatch('[a-fA-F0-9]{64}', public), 'Invalid public key')
+                  Path('key.der').write_bytes(bytes.fromhex('302a300506032b6570032100' + public))
+                  Path('sig').write_bytes(bytes.fromhex(env['signature']))
+                  Path('payload').write_bytes(domain + json.dumps(d,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii'))
+                  subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey','key.der','-keyform','DER',
+                                  '-rawin','-in','payload','-sigfile','sig'],check=True)
+              return d
+
+          def package(r, d):
+              name = f"pop{d['pop']}-{d['blob'][:24]}.maple"
+              b = download(asset(r, name), d['size']+16)
+              check(len(b)==d['size']+16 and digest(b)==d['blob'], 'Encrypted package mismatch')
+              return name, b
+
+          def rename(a, name):
+              request(f"{api}/assets/{a['id']}", '-X','PATCH','-f','name='+name)
+
+          def upload(name, raw):
+              Path(name).write_bytes(raw)
+              gh('release','upload',tag,name,'--repo',repo)
+
+          def run():
+              wanted = os.environ.get('REQUEST','')
+              if os.environ['GITHUB_EVENT_NAME'] == 'push':
+                  change = request(f"repos/{repo}/commits/{os.environ['GITHUB_SHA']}")
+                  if any(f['filename']=='maplealert/request.json' and f['status'] in ('added','modified') for f in change['files']):
+                      wanted = str(json.loads(gh('api', f"repos/{repo}/contents/maplealert/request.json?ref={os.environ['GITHUB_SHA']}",
+                                                '-H','Accept: application/vnd.github.raw+json'))['pop'])
+              live = release(tag)
+              check(live['id'] == 502518988, 'Unexpected destination')
+              old = asset(live,index)
+              old_raw = download(old,2097152)
+              before = verify(old_raw)
+              if not wanted:
+                  package(live,before)
+                  print('Verified existing channel, no changes: pop',before['pop'])
+                  return
+              check(public and re.fullmatch('[1-9][0-9]{0,5}',wanted), 'Set the verification key and request a version')
+              n = int(wanted)
+              check(n == before['pop'] + 1, 'Expected next version')
+              stage = release('maplealert-stage-pop'+wanted)
+              raw = download(asset(stage,index),2097152)
+              d = verify(raw)
+              check(d['pop']==n and d['sha']!=before['sha'], 'Unexpected or duplicate build')
+              name, blob = package(stage,d)
+              if not any(a['name']==name for a in live['assets']):
+                  upload(name,blob)
+              del blob
+              package(release(tag),d)
+              pending = f"pending-{n}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.json"
+              upload(pending,raw)
+              r = release(tag)
+              candidate = asset(r,pending)
+              check(download(candidate,2097152)==raw and asset(r,index)['id']==old['id'], 'Concurrent publish or upload mismatch')
+              rename(old, f"backup-pop{before['pop']}-{old['id']}.json")
+              try:
+                  rename(candidate,index)
+                  check(download(asset(release(tag),index),2097152)==raw,'Manifest verification failed')
+              except Exception:
+                  current = next((a for a in release(tag)['assets'] if a['name']==index),None)
+                  if current and current['id']==candidate['id']:
+                      rename(candidate,pending)
+                      current = None
+                  if current is None:
+                      rename(old,index)
+                  raise
+              print('Published and verified pop',n)
+
+          with tempfile.TemporaryDirectory() as tmp:
+              os.chdir(tmp)
+              run()
