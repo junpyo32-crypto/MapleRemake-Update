@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/maplealert-publish.yml', 'maplealert/request.json']
+  release:
+    types: [published]
   repository_dispatch:
     types: [maplealert-ready]
   workflow_dispatch:
@@ -14,8 +16,9 @@ on:
 
 # No checkout, build secrets, customer database or signing key on this public runner.
 # A trusted builder stages MapleAlert.json and its encrypted .maple in a prerelease
-# tagged maplealert-stage-popN. Send maplealert-ready with client_payload.pop = N,
-# or commit {"pop":N} to maplealert/request.json on main to promote the signed pair.
+# tagged maplealert-stage-popN. Publication triggers automatic promotion. For a retry,
+# dispatch maplealert-ready with client_payload.pop = N or commit {"pop":N} to
+# maplealert/request.json on main. Never put source or a private key here.
 # Set the Actions variable MAPLEALERT_PUBLIC_KEY to the existing Ed25519 public key (hex).
 permissions: {}
 concurrency:
@@ -24,7 +27,11 @@ concurrency:
 
 jobs:
   channel:
-    if: github.ref == 'refs/heads/main' && github.repository == 'junpyo32-crypto/MapleRemake-Update'
+    if: >-
+      github.repository == 'junpyo32-crypto/MapleRemake-Update' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'release' && github.event.release.prerelease &&
+        startsWith(github.ref, 'refs/tags/maplealert-stage-pop')))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
@@ -112,11 +119,17 @@ jobs:
 
           def run():
               wanted = os.environ.get('REQUEST','')
+              if os.environ['GITHUB_EVENT_NAME'] == 'release':
+                  match = re.fullmatch(r'maplealert-stage-pop([1-9][0-9]{0,5})', os.environ['GITHUB_REF_NAME'])
+                  check(match, 'Invalid staging tag')
+                  wanted = match.group(1)
               if os.environ['GITHUB_EVENT_NAME'] == 'push':
                   change = request(f"repos/{repo}/commits/{os.environ['GITHUB_SHA']}")
                   if any(f['filename']=='maplealert/request.json' and f['status'] in ('added','modified') for f in change['files']):
                       wanted = str(json.loads(gh('api', f"repos/{repo}/contents/maplealert/request.json?ref={os.environ['GITHUB_SHA']}",
                                                 '-H','Accept: application/vnd.github.raw+json'))['pop'])
+              if wanted and not public:
+                  raise RuntimeError('Set MAPLEALERT_PUBLIC_KEY before publishing. The live channel was not modified.')
               live = release(tag)
               check(live['id'] == 502518988, 'Unexpected destination')
               old = asset(live,index)
@@ -128,6 +141,12 @@ jobs:
                   return
               check(public and re.fullmatch('[1-9][0-9]{0,5}',wanted), 'Set the verification key and request a version')
               n = int(wanted)
+              if n == before['pop']:
+                  check(download(asset(release('maplealert-stage-pop'+wanted),index),2097152)==old_raw,
+                        'This version number is already in use')
+                  package(live,before)
+                  print('Already published and verified pop', n)
+                  return
               check(n == before['pop'] + 1, 'Expected next version')
               stage = release('maplealert-stage-pop'+wanted)
               raw = download(asset(stage,index),2097152)
